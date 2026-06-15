@@ -33,6 +33,12 @@ experience on the Mac.
 - 🌙 **Runs in the background** when the window is closed, so notifications keep arriving
 - 🔗 External links open in your default browser
 
+> **Status — v0.1.0 (early).** Confirmed working: the app launches, **stays logged
+> in**, conversations render, and notification permission is granted. **Wired but
+> not yet fully end-to-end tested:** voice/video calls, attachment send/receive,
+> and notification toasts. If something doesn't work, please
+> [open an issue](https://github.com/aunguyen/OWLMsg/issues).
+
 ## Install
 
 ### Option A — Download a release (no build tools)
