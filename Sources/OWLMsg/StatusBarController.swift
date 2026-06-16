@@ -13,6 +13,7 @@ final class StatusBarController {
     )
 
     var onShow: (() -> Void)?
+    var onTestNotification: (() -> Void)?
 
     init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -55,6 +56,10 @@ final class StatusBarController {
         launchAtLoginItem.state = LoginItemManager.isEnabled ? .on : .off
         menu.addItem(launchAtLoginItem)
 
+        let testItem = NSMenuItem(title: "Send Test Notification", action: #selector(sendTestNotification), keyEquivalent: "")
+        testItem.target = self
+        menu.addItem(testItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit OWLMsg", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -65,6 +70,10 @@ final class StatusBarController {
 
     @objc private func showWindow() {
         onShow?()
+    }
+
+    @objc private func sendTestNotification() {
+        onTestNotification?()
     }
 
     @objc private func toggleLaunchAtLogin() {

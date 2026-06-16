@@ -10,6 +10,12 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
     private(set) var webView: WKWebView!
     private var callWindows: [ObjectIdentifier: NSWindow] = [:]
 
+    // New-message notifications are derived from the unread count in the title.
+    private var lastUnreadCount = 0
+    private var isSettling = false       // suppress notifications right after a (re)load
+    private var settleTimer: Timer?
+    private static let settleSeconds: TimeInterval = 5
+
     /// Latest unread count parsed from the page title.
     var onUnreadCountChange: ((Int) -> Void)?
     /// A web notification the page raised (title, body).
@@ -21,10 +27,12 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
     }
 
     func load() {
+        beginSettling()
         webView.load(URLRequest(url: AppConfig.startURL))
     }
 
     func reload() {
+        beginSettling()
         if webView.url == nil {
             load()
         } else {
@@ -83,15 +91,48 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         switch type {
         case "title":
             let title = body["title"] as? String ?? ""
-            onUnreadCountChange?(UnreadCountParser.count(fromTitle: title))
-        case "notification":
-            onNotification?(body["title"] as? String ?? "", body["body"] as? String ?? "")
+            handleUnread(count: UnreadCountParser.count(fromTitle: title))
         default:
             break
         }
     }
 
+    /// Updates the badge from the unread count and, when the count *increases*
+    /// after the page has settled, raises a new-message notification.
+    private func handleUnread(count: Int) {
+        onUnreadCountChange?(count)
+
+        // During the post-(re)load settle window the title flickers 0 -> N as the
+        // SPA boots, which would look like a brand-new message. Re-baseline silently.
+        if isSettling {
+            lastUnreadCount = count
+            return
+        }
+
+        // Only notify when not looking at the app (you'd see the message anyway).
+        if count > lastUnreadCount && !NSApplication.shared.isActive {
+            let body = count == 1 ? "You have a new message." : "You have \(count) unread conversations."
+            onNotification?("Messenger", body)
+        }
+        lastUnreadCount = count
+    }
+
+    /// Suppress notifications for a few seconds after a navigation so the title's
+    /// transient 0 -> N flicker on (re)load doesn't fire a phantom toast.
+    private func beginSettling() {
+        isSettling = true
+        settleTimer?.invalidate()
+        settleTimer = Timer.scheduledTimer(withTimeInterval: Self.settleSeconds, repeats: false) { [weak self] _ in
+            self?.isSettling = false
+        }
+    }
+
     // MARK: - Navigation
+
+    // Any full page load (including Facebook-driven re-auth) starts a settle window.
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        beginSettling()
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

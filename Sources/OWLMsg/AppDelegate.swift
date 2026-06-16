@@ -44,6 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         notifications.onActivated = { [weak self] in self?.showWindow() }
         statusBar.onShow = { [weak self] in self?.showWindow() }
+        statusBar.onTestNotification = { [weak self] in
+            self?.notifications.post(title: "OWLMsg", body: "Test notification — notifications are working.")
+        }
     }
 
     private func showWindow() {
