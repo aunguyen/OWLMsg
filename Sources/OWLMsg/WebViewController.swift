@@ -6,9 +6,14 @@ import OWLMsgCore
 /// persistent login, calls (media capture), attachment upload/download,
 /// external-link handling, call popups, and the JS bridge.
 final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
-                               WKUIDelegate, WKDownloadDelegate {
+                               WKUIDelegate, WKDownloadDelegate, NSWindowDelegate {
     private(set) var webView: WKWebView!
     private var callWindows: [ObjectIdentifier: NSWindow] = [:]
+
+    /// Per-download state: where it's being written, and (for a download spawned
+    /// by a `window.open` popup) a strong ref that keeps the source web view
+    /// alive after its blank window is closed, until the download completes.
+    private var activeDownloads: [ObjectIdentifier: (destination: URL?, sourcePopup: WKWebView?)] = [:]
 
     // New-message notifications are derived from the unread count in the title.
     private var lastUnreadCount = 0
@@ -51,6 +56,8 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         config.websiteDataStore = store
 
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.applicationNameForUserAgent = AppConfig.safariUASuffix
+        config.preferences.isElementFullscreenEnabled = true // fullscreen video
 
         let controller = WKUserContentController()
         controller.addUserScript(
@@ -62,7 +69,6 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.customUserAgent = AppConfig.userAgent
         webView.allowsBackForwardNavigationGestures = true
         return webView
     }
@@ -85,7 +91,10 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
     // MARK: - JS bridge
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
+        // Popups (call windows) share this content controller and would clobber
+        // the badge / fire phantom notifications: only the main view counts.
+        guard message.webView === webView,
+              let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
 
         switch type {
@@ -131,33 +140,55 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
 
     // Any full page load (including Facebook-driven re-auth) starts a settle window.
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        beginSettling()
+        if webView === self.webView { beginSettling() }
+    }
+
+    // A popup whose only navigation failed (or became a download, which cancels
+    // it with NSURLErrorCancelled) has nothing to show — close the blank window.
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        if webView !== self.webView, webView.url == nil {
+            callWindows[ObjectIdentifier(webView)]?.close()
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.navigationType == .linkActivated,
-           let url = navigationAction.request.url,
-           LinkClassifier.opensExternally(url) {
-            NSWorkspace.shared.open(url)
+        switch NavigationRouter.decide(
+            shouldPerformDownload: navigationAction.shouldPerformDownload,
+            isLinkActivated: navigationAction.navigationType == .linkActivated,
+            url: navigationAction.request.url
+        ) {
+        case .download:
+            decisionHandler(.download)
+        case .openExternally:
+            if let url = navigationAction.request.url { NSWorkspace.shared.open(url) }
             decisionHandler(.cancel)
-            return
+        case .allow:
+            decisionHandler(.allow)
         }
-        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        // Anything the view can't render (attachments, etc.) becomes a download.
-        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+        // Content-Disposition: attachment (Messenger's CDN download links) and
+        // unrenderable MIME types both become downloads — WebKit converts neither
+        // on its own.
+        let disposition = (navigationResponse.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition")
+        let download = DownloadPolicy.shouldDownloadResponse(
+            contentDisposition: disposition,
+            canShowMIMEType: navigationResponse.canShowMIMEType
+        )
+        decisionHandler(download ? .download : .allow)
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        download.delegate = self
+        adopt(download, from: webView)
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        download.delegate = self
+        adopt(download, from: webView)
     }
 
     // MARK: - UI delegate (calls, uploads, popups)
@@ -175,7 +206,14 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.begin { completionHandler($0 == .OK ? panel.urls : nil) }
+        // As a sheet on the web view's window — a modeless panel from a
+        // background app can appear behind everything ("attach did nothing").
+        if let window = webView.window {
+            panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.urls : nil) }
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin { completionHandler($0 == .OK ? panel.urls : nil) }
+        }
     }
 
     /// Calls and other popups open in their own window so `window.close()` works.
@@ -189,7 +227,6 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         let popup = WKWebView(frame: .zero, configuration: configuration)
         popup.navigationDelegate = self
         popup.uiDelegate = self
-        popup.customUserAgent = AppConfig.userAgent
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
@@ -200,26 +237,49 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         window.center()
         window.contentView = popup
         window.isReleasedWhenClosed = false
+        window.delegate = self // teardown on close — red button included
         window.makeKeyAndOrderFront(nil)
 
         callWindows[ObjectIdentifier(popup)] = window
         return popup
     }
 
+    // JS `window.close()` — route through the window so windowWillClose cleans up.
     func webViewDidClose(_ webView: WKWebView) {
-        if let window = callWindows.removeValue(forKey: ObjectIdentifier(webView)) {
-            window.close()
+        callWindows[ObjectIdentifier(webView)]?.close()
+    }
+
+    /// Closing a call/popup window by ANY path must unload its page. Without
+    /// this, the red button left the web view alive off-screen with the mic and
+    /// camera still capturing.
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let entry = callWindows.first(where: { $0.value === window }) else { return }
+        callWindows.removeValue(forKey: entry.key)
+        if let popup = window.contentView as? WKWebView {
+            popup.stopLoading()
+            popup.loadHTMLString("", baseURL: nil) // unload → media capture stops
+            window.contentView = nil
         }
     }
 
-    // JS dialogs — keep them native so confirmations in calls/chats work.
+    // JS dialogs — native, but as window sheets: `runModal` blocked the whole
+    // app (every window, calls included) until dismissed.
+    private func present(_ alert: NSAlert, over webView: WKWebView,
+                         completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        if let window = webView.window {
+            alert.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            completion(alert.runModal())
+        }
+    }
+
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = NSAlert()
         alert.messageText = AppConfig.displayName
         alert.informativeText = message
-        alert.runModal()
-        completionHandler()
+        present(alert, over: webView) { _ in completionHandler() }
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
@@ -229,24 +289,64 @@ final class WebViewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
-        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        present(alert, over: webView) { completionHandler($0 == .alertFirstButtonReturn) }
+    }
+
+    // Unimplemented, JS `prompt()` silently returned null.
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = AppConfig.displayName
+        alert.informativeText = prompt
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        present(alert, over: webView) {
+            completionHandler($0 == .alertFirstButtonReturn ? field.stringValue : nil)
+        }
     }
 
     // MARK: - Downloads
+
+    /// Wires a new WKDownload up, and if it came from a popup opened solely to
+    /// trigger it (navigation never committed), closes that blank window while
+    /// keeping the popup web view alive until the download completes.
+    private func adopt(_ download: WKDownload, from webView: WKWebView) {
+        download.delegate = self
+        var entry: (destination: URL?, sourcePopup: WKWebView?) = (nil, nil)
+        if webView !== self.webView, webView.url == nil,
+           let window = callWindows[ObjectIdentifier(webView)] {
+            entry.sourcePopup = webView
+            window.close()
+        }
+        activeDownloads[ObjectIdentifier(download)] = entry
+    }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
-        completionHandler(uniqueDestination(in: downloads, filename: suggestedFilename))
+        // Filename comes from `suggestedFilename`, never the URL — blob: URLs
+        // (E2EE media) carry no usable name.
+        let destination = uniqueDestination(in: downloads, filename: suggestedFilename)
+        activeDownloads[ObjectIdentifier(download)]?.destination = destination
+        completionHandler(destination)
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        NSSound.beep()
+        let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        let name = entry?.destination?.lastPathComponent ?? "Attachment"
+        onNotification?("Download complete", "\(name) saved to Downloads.")
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        let name = entry?.destination?.lastPathComponent ?? "attachment"
         NSLog("OWLMsg download failed: \(error.localizedDescription)")
+        onNotification?("Download failed", "Couldn't save \(name): \(error.localizedDescription)")
     }
 
     private func uniqueDestination(in directory: URL, filename: String) -> URL {

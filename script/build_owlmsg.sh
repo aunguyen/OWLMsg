@@ -6,7 +6,7 @@ set -euo pipefail
 APP_NAME="OWLMsg"
 BUNDLE_ID="com.owlmsg.app"
 MIN_SYS="14.0"
-VERSION="0.1.1"
+VERSION="0.1.2"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"

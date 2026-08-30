@@ -17,11 +17,12 @@
 
 ## Why
 
-Meta **discontinued the standalone Messenger app for macOS**. The only official
-option left is `messenger.com` in a browser tab — no dedicated window, no Dock
-unread badge, no background notifications, no menu-bar presence, and it competes
-with all your other tabs. OWLMsg brings back a focused, app-like Messenger
-experience on the Mac.
+Meta **discontinued the standalone Messenger app for macOS** (Dec 2025), then
+**shut down messenger.com itself** (Apr 2026 — it now redirects to
+`facebook.com/messages`). The only official option left is Facebook in a
+browser tab — no dedicated window, no Dock unread badge, no background
+notifications, no menu-bar presence, and it competes with all your other tabs.
+OWLMsg brings back a focused, app-like Messenger experience on the Mac.
 
 ## Features
 
@@ -33,10 +34,12 @@ experience on the Mac.
 - 🌙 **Runs in the background** when the window is closed, so notifications keep arriving
 - 🔗 External links open in your default browser
 
-> **Status — v0.1.1 (early).** Confirmed working: the app launches, **stays logged
+> **Status — v0.1.2 (early).** Confirmed working: the app launches, **stays logged
 > in**, conversations render, and **new-message notifications** fire (with Dock
-> badge). **Wired but not yet fully end-to-end tested:** voice/video calls and
-> attachment send/receive. If something doesn't work, please
+> badge). v0.1.2 fixed the three defects that broke **attachment/video downloads**
+> (verified against a WKWebView probe harness) and made **closing a call window
+> actually end the call** — live in-app verification against Messenger itself is
+> still pending. If something doesn't work, please
 > [open an issue](https://github.com/aunguyen/OWLMsg/issues).
 
 ## Install
